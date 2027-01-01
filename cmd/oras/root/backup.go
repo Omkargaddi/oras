@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -103,6 +104,8 @@ func backupCmd() *cobra.Command {
 		Short: "Back up artifacts from a registry into an OCI image layout",
 		Long: `Back up artifacts from a registry into an OCI image layout, saved either as a directory or a tar archive.
 The output format is determined by the file extension of the specified output path: if it ends with ".tar", the output will be a tar archive; otherwise, it will be a directory.
+
+Tar backups need temporary space for both the OCI layout and the new archive alongside the output. When overwriting an existing archive in a read-only directory, the system temporary directory is used instead.
 
 Credentials come from "oras login" or --registry-config. --registry-config uses only that file, not auth.json or the default Docker config. TLS, plain HTTP, and referrers API support are read per host from registries.conf and certs.d. A host marked insecure = true in registries.conf tries unverified HTTPS first and falls back to plain HTTP.
 
@@ -243,9 +246,9 @@ func runBackup(cmd *cobra.Command, opts *backupOptions) (retErr error) {
 		}
 
 		// create a temporary directory as the working directory for OCI store
-		tempDir, err := os.MkdirTemp("", "oras-backup-*")
+		tempDir, err := createBackupTempDir(opts.output, outputExisted)
 		if err != nil {
-			return fmt.Errorf("failed to create temporary directory for backup: %w", err)
+			return err
 		}
 		defer func() {
 			if err := os.RemoveAll(tempDir); err != nil {
@@ -802,7 +805,10 @@ func checkBackupOutput(output string, format outputFormat) error {
 			if err != nil {
 				return fmt.Errorf("unable to create output file %s: %w", output, err)
 			}
-			return fp.Close()
+			if err := fp.Close(); err != nil {
+				return err
+			}
+			return checkBackupTempDir(output, true)
 		case !fi.IsDir():
 			return fmt.Errorf("failed to prepare OCI store for backup: the output path %q already exists and is not a directory", output)
 		}
@@ -830,7 +836,7 @@ func checkBackupOutput(output string, format outputFormat) error {
 		if err := checkWritable(parent); err != nil {
 			return fmt.Errorf("unable to create output file %s: %w", output, err)
 		}
-		return nil
+		return checkBackupTempDir(output, false)
 	}
 	// a backup creates a directory output with its missing parents, which
 	// fails if the nearest existing one is a file
@@ -850,6 +856,34 @@ func checkBackupOutput(output string, format outputFormat) error {
 		}
 		return nil
 	}
+}
+
+// createBackupTempDir creates the OCI layout staging directory alongside the
+// archive. An existing writable archive in a read-only directory can still
+// be overwritten using the system temporary directory.
+func createBackupTempDir(output string, outputExisted bool) (string, error) {
+	target := output
+	if resolved, err := filepath.EvalSymlinks(output); err == nil {
+		target = resolved
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(target), ".oras-backup-*")
+	if outputExisted && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+		dir, err = os.MkdirTemp("", "oras-backup-*")
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to create temporary directory for backup: %w", err)
+	}
+	return dir, nil
+}
+
+// checkBackupTempDir checks that the OCI layout staging directory can be
+// created and removes it without writing the backup.
+func checkBackupTempDir(output string, outputExisted bool) error {
+	dir, err := createBackupTempDir(output, outputExisted)
+	if err != nil {
+		return err
+	}
+	return os.Remove(dir)
 }
 
 // checkLayoutIndex checks that the index of the OCI layout in dir can be

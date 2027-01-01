@@ -20,14 +20,62 @@ package root
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
+	"github.com/oras-project/oras-go/v3/content/oci"
 	orasio "oras.land/oras/internal/io"
 )
+
+func Test_backupCmd_tarStagingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "backup.tar")
+	t.Setenv("TMPDIR", filepath.Join(dir, "missing"))
+	repo, reg, _ := serveTaggedRegistry(t)
+	ref := strings.Replace(repo.Reference().String(), "127.0.0.1", "localhost", 1) + ":v1"
+	reg.alter = func(digest.Digest) ([]byte, bool) {
+		entries, err := filepath.Glob(filepath.Join(dir, ".oras-backup-*"))
+		if err != nil || len(entries) != 1 {
+			t.Errorf("staging directories = %v, %v, want one next to the archive", entries, err)
+		}
+		return nil, false
+	}
+
+	for _, dryRun := range []bool{true, false} {
+		cmd := backupCmd()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		args := []string{"--output", output, ref}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("backup (dry run = %v) failed: %v", dryRun, err)
+		}
+		if dryRun {
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("dry run left %v in the directory: %v", entries, err)
+			}
+		}
+	}
+	store, err := oci.NewFromTar(t.Context(), output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Resolve(t.Context(), ref); err != nil || got.Digest != reg.tags["v1"].Digest {
+		t.Errorf("backed up manifest = %v, %v, want %v", got.Digest, err, reg.tags["v1"].Digest)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "backup.tar" {
+		t.Errorf("output directory holds %v, %v, want only backup.tar", entries, err)
+	}
+}
 
 func Test_checkBackupOutput_readOnly(t *testing.T) {
 	if os.Geteuid() == 0 {
@@ -81,6 +129,33 @@ func Test_checkBackupOutput_readOnly(t *testing.T) {
 		}
 		if err := checkBackupOutput(output, outputFormatTar); !errors.Is(err, fs.ErrPermission) {
 			t.Fatalf("checkBackupOutput() error = %v, want %v", err, fs.ErrPermission)
+		}
+	})
+
+	t.Run("writable tar archive in a read-only directory", func(t *testing.T) {
+		dir := t.TempDir()
+		output := filepath.Join(dir, "backup.tar")
+		if err := os.WriteFile(output, []byte("old content"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+		if err := checkBackupOutput(output, outputFormatTar); err != nil {
+			t.Fatal(err)
+		}
+		if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+			t.Errorf("dry run left %v in the temporary directory: %v", entries, err)
+		}
+		t.Setenv("TMPDIR", filepath.Join(tmpDir, "missing"))
+		if err := checkBackupOutput(output, outputFormatTar); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("checkBackupOutput() error = %v, want %v", err, fs.ErrNotExist)
+		}
+		if got, err := os.ReadFile(output); err != nil || string(got) != "old content" {
+			t.Errorf("backup.tar = %q, %v, want the original content", got, err)
 		}
 	})
 }
